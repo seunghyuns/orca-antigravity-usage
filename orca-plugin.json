@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Displays all Antigravity quota buckets (Gemini 5h/weekly & Claude/GPT 5h/weekly) in Orca's status bar, locally or via SSH.",
   "engines": {
     "orca": ">=1.4.248"

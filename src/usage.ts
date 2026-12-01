@@ -146,7 +146,7 @@ export function formatStatusBar(
   tooltipLines.push(`\n갱신: ${hh}:${mi} · 클릭하여 새로고침`)
 
   return {
-    text: `AGY ${segments.join(' | ')}`,
+    text: `AGY ${modeLabel} ${segments.join(' | ')}`,
     tone,
     tooltip: tooltipLines.join('\n')
   }

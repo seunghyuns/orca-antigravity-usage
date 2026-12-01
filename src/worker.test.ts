@@ -16,11 +16,11 @@ test('parses all 4 Antigravity quota buckets and formats remaining/used modes', 
   const nowMs = Date.parse('2026-12-01T02:00:00Z')
   const rem = formatStatusBar(buckets, nowMs, 'remaining')
   assert.equal(rem.tone, 'neutral')
-  assert.equal(rem.text, 'AGY G 96% 4h28m · 98% 6d23h | C/G 100% · 100%')
+  assert.equal(rem.text, 'AGY 남음 G 96% 4h28m · 98% 6d23h | C/G 100% · 100%')
   assert.ok(rem.tooltip.includes('남음 96% / 사용 4%'))
 
   const used = formatStatusBar(buckets, nowMs, 'used')
-  assert.equal(used.text, 'AGY G 4% 4h28m · 2% 6d23h | C/G 0% · 0%')
+  assert.equal(used.text, 'AGY 사용 G 4% 4h28m · 2% 6d23h | C/G 0% · 0%')
 })
 
 test('switches status bar tone to warning/danger when any bucket is low', () => {
@@ -62,7 +62,7 @@ test('worker updates statusBar on activation and forwards sshTarget setting', as
   )
 
   const res = await worker.command('antigravity-usage.refresh')
-  assert.ok(typeof res === 'string' && res.startsWith('AGY G 96%'))
+  assert.ok(typeof res === 'string' && res.startsWith('AGY 남음 G 96%'))
   assert.equal(seenSshTarget, 'dev@example-mac')
   assert.equal(worker.refusals.length, 0)
 
