@@ -1,0 +1,74 @@
+{
+  "manifestVersion": 2,
+  "id": "antigravity-usage",
+  "name": "Antigravity Usage",
+  "version": "0.2.0",
+  "description": "Displays all Antigravity quota buckets (Gemini 5h/weekly & Claude/GPT 5h/weekly) in Orca's status bar, locally or via SSH.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "agy-usage",
+        "text": "AGY …",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "Antigravity 전체 사용량 불러오는 중… (클릭하여 새로고침)",
+        "command": "antigravity-usage.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "antigravity-usage.refresh",
+        "title": "Refresh Antigravity Usage"
+      }
+    ],
+    "settings": [
+      {
+        "key": "displayMode",
+        "title": "Display mode",
+        "description": "Show remaining percentage (남음) or used percentage (사용).",
+        "type": "string",
+        "default": "remaining",
+        "enum": [
+          "remaining",
+          "used"
+        ],
+        "enumLabels": [
+          "남음 (%)",
+          "사용 (%)"
+        ]
+      },
+      {
+        "key": "pollIntervalMinutes",
+        "title": "Refresh interval (minutes)",
+        "description": "How often to poll `agy -p \"/usage\"` in minutes (1-60).",
+        "type": "integer",
+        "default": 3
+      },
+      {
+        "key": "agyPath",
+        "title": "Antigravity CLI path",
+        "description": "Optional local path to `agy` (or remote path when SSH target is set). Leave blank to auto-detect.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "sshTarget",
+        "title": "SSH host (optional)",
+        "description": "If set (e.g. user@macbook-ip or SSH config alias), polls `agy -p \"/usage\"` on that remote host over SSH.",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  }
+}
