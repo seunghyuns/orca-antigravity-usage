@@ -39,48 +39,109 @@ function writeLocalSnapshot(agy: UsageBucket[], glm: UsageBucket[]): void {
   }
 }
 
-function fetchRemoteSnapshot(
+function resolveSshBinary(): string {
+  if (process.platform === 'win32') {
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows'
+    const winSsh = join(sysRoot, 'System32', 'OpenSSH', 'ssh.exe')
+    if (existsSync(winSsh)) return winSsh
+    return 'ssh.exe'
+  }
+  return 'ssh'
+}
+
+function buildSshArgs(sshTarget: string, remoteCmd: string): string[] {
+  const args = [
+    '-T',
+    '-n',
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'ConnectTimeout=6',
+    '-o',
+    'StrictHostKeyChecking=accept-new'
+  ]
+  const sshDir = join(homedir(), '.ssh')
+  for (const keyName of ['id_ed25519', 'id_rsa']) {
+    const keyPath = join(sshDir, keyName)
+    if (existsSync(keyPath)) {
+      args.push('-i', keyPath)
+      break
+    }
+  }
+  const knownHosts = join(sshDir, 'known_hosts')
+  if (existsSync(knownHosts)) {
+    args.push('-o', `UserKnownHostsFile=${knownHosts}`)
+  }
+  args.push(sshTarget, remoteCmd)
+  return args
+}
+
+function runSshCommand(sshTarget: string, remoteCmd: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sshBin = resolveSshBinary()
+    const args = buildSshArgs(sshTarget, remoteCmd)
+    const child = spawn(sshBin, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    })
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      child.kill()
+      reject(new Error(`ssh timeout (${CMD_TIMEOUT_MS}ms)`))
+    }, CMD_TIMEOUT_MS)
+    timer.unref?.()
+
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk)
+    })
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    child.on('error', (err) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    })
+    child.on('close', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (code !== 0) {
+        reject(new Error(`exit ${code}: ${stderr.trim() || 'no stderr'}`))
+        return
+      }
+      resolve(stdout)
+    })
+  })
+}
+
+async function fetchRemoteSnapshot(
   sshTarget: string,
   log?: (msg: string) => void
 ): Promise<UsageSnapshot | null> {
-  return new Promise((resolve) => {
-    const sshBin = process.platform === 'win32' ? 'ssh.exe' : 'ssh'
-    execFile(
-      sshBin,
-      [
-        '-o',
-        'BatchMode=yes',
-        '-o',
-        'ConnectTimeout=6',
-        '-o',
-        'StrictHostKeyChecking=accept-new',
-        sshTarget,
-        `cat ~/${SNAPSHOT_REL_PATH}`
-      ],
-      { timeout: CMD_TIMEOUT_MS, maxBuffer: 256 * 1024 },
-      (err, stdout, stderr) => {
-        if (err || !stdout.trim()) {
-          log?.(`remote snapshot failed: ${stderr?.trim() || err?.message || 'empty stdout'}`)
-          resolve(null)
-          return
-        }
-        try {
-          const parsed = JSON.parse(stdout) as Partial<UsageSnapshot>
-          if (Array.isArray(parsed.agy) || Array.isArray(parsed.glm)) {
-            resolve({
-              updatedAt: Number(parsed.updatedAt || Date.now()),
-              agy: Array.isArray(parsed.agy) ? parsed.agy : [],
-              glm: Array.isArray(parsed.glm) ? parsed.glm : []
-            })
-            return
-          }
-        } catch (e) {
-          log?.(`remote snapshot parse failed: ${e instanceof Error ? e.message : String(e)}`)
-        }
-        resolve(null)
+  try {
+    const stdout = await runSshCommand(sshTarget, `cat ~/${SNAPSHOT_REL_PATH}`)
+    if (!stdout.trim()) {
+      log?.('remote snapshot failed: empty stdout')
+      return null
+    }
+    const parsed = JSON.parse(stdout) as Partial<UsageSnapshot>
+    if (Array.isArray(parsed.agy) || Array.isArray(parsed.glm)) {
+      return {
+        updatedAt: Number(parsed.updatedAt || Date.now()),
+        agy: Array.isArray(parsed.agy) ? parsed.agy : [],
+        glm: Array.isArray(parsed.glm) ? parsed.glm : []
       }
-    )
-  })
+    }
+  } catch (e) {
+    log?.(`remote snapshot failed: ${e instanceof Error ? e.message : String(e)}`)
+  }
+  return null
 }
 
 const ZAI_ENDPOINTS = [
