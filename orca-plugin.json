@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "antigravity-usage",
   "name": "Antigravity & GLM Usage",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Displays all Antigravity (Gemini & Claude/GPT) and GLM Coding Plan (Z.ai) quota buckets in Orca's status bar.",
   "engines": {
     "orca": ">=1.4.248"
@@ -72,10 +72,17 @@
       },
       {
         "key": "sshTarget",
-        "title": "SSH host for Antigravity (optional)",
-        "description": "If set (e.g. user@macbook-ip or SSH alias), polls `agy -p \"/usage\"` on that host over SSH.",
+        "title": "Remote host (HTTP URL or SSH)",
+        "description": "Use http://<mac-ip>:18421/usage.json (recommended on Windows) or user@host over SSH.",
         "type": "string",
         "default": ""
+      },
+      {
+        "key": "servePort",
+        "title": "Snapshot HTTP port (0 to disable)",
+        "description": "When running locally (Remote host blank), serves read-only percentage snapshot at /usage.json on this port.",
+        "type": "integer",
+        "default": 18421
       },
       {
         "key": "zaiApiKey",

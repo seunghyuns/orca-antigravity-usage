@@ -1,5 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -120,12 +122,62 @@ function runSshCommand(sshTarget: string, remoteCmd: string): Promise<string> {
   })
 }
 
-async function fetchRemoteSnapshot(
-  sshTarget: string,
+function fetchHttpSnapshot(
+  urlStr: string,
   log?: (msg: string) => void
 ): Promise<UsageSnapshot | null> {
+  return new Promise((resolve) => {
+    const client = urlStr.startsWith('https://') ? https : http
+    const req = client.get(urlStr, { timeout: 6000 }, (res) => {
+      if ((res.statusCode ?? 0) !== 200) {
+        log?.(`http snapshot failed: HTTP ${res.statusCode}`)
+        res.resume()
+        resolve(null)
+        return
+      }
+      let body = ''
+      res.setEncoding('utf-8')
+      res.on('data', (chunk) => {
+        body += chunk
+      })
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(body) as Partial<UsageSnapshot>
+          if (Array.isArray(parsed.agy) || Array.isArray(parsed.glm)) {
+            resolve({
+              updatedAt: Number(parsed.updatedAt || Date.now()),
+              agy: Array.isArray(parsed.agy) ? parsed.agy : [],
+              glm: Array.isArray(parsed.glm) ? parsed.glm : []
+            })
+            return
+          }
+        } catch (e) {
+          log?.(`http snapshot parse failed: ${e instanceof Error ? e.message : String(e)}`)
+        }
+        resolve(null)
+      })
+    })
+    req.on('timeout', () => {
+      req.destroy()
+      log?.('http snapshot failed: timeout')
+      resolve(null)
+    })
+    req.on('error', (err) => {
+      log?.(`http snapshot failed: ${err.message}`)
+      resolve(null)
+    })
+  })
+}
+
+async function fetchRemoteSnapshot(
+  target: string,
+  log?: (msg: string) => void
+): Promise<UsageSnapshot | null> {
+  if (/^https?:\/\//i.test(target)) {
+    return fetchHttpSnapshot(target, log)
+  }
   try {
-    const stdout = await runSshCommand(sshTarget, `cat ~/${SNAPSHOT_REL_PATH}`)
+    const stdout = await runSshCommand(target, `cat ~/${SNAPSHOT_REL_PATH}`)
     if (!stdout.trim()) {
       log?.('remote snapshot failed: empty stdout')
       return null
@@ -333,8 +385,56 @@ export function createActivator(
 ) {
   return function activate(orca: OrcaWorkerApi): () => void {
     let timer: ReturnType<typeof setInterval> | null = null
+    let server: http.Server | null = null
+    let listeningPort = 0
+    let latestSnap: UsageSnapshot | null = null
     let inFlight: Promise<string> | null = null
     let disposed = false
+
+    const stopServer = (): void => {
+      if (server) {
+        try {
+          server.close()
+        } catch {
+          // ignore
+        }
+        server = null
+        listeningPort = 0
+      }
+    }
+
+    const ensureServer = (port: number, enabled: boolean): void => {
+      if (!enabled || port <= 0 || port > 65535) {
+        stopServer()
+        return
+      }
+      if (server && listeningPort === port) return
+      stopServer()
+      try {
+        const srv = http.createServer((req, res) => {
+          if (req.method === 'GET' && (req.url === '/usage.json' || req.url === '/')) {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify(latestSnap ?? { updatedAt: 0, agy: [], glm: [] }))
+            return
+          }
+          res.writeHead(404)
+          res.end()
+        })
+        srv.on('error', (err) => {
+          orca.log(`snapshot server error on :${port}: ${err.message}`)
+          if (server === srv) {
+            server = null
+            listeningPort = 0
+          }
+        })
+        srv.listen(port, '0.0.0.0')
+        srv.unref?.()
+        server = srv
+        listeningPort = port
+      } catch (err) {
+        orca.log(`snapshot server start failed: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
 
     const readConfig = async (): Promise<{
       pollMinutes: number
@@ -342,6 +442,7 @@ export function createActivator(
       sshTarget: string
       zaiApiKey: string
       displayMode: DisplayMode
+      servePort: number
     }> => {
       try {
         const { settings } = await orca.host.call('settings.get')
@@ -353,14 +454,17 @@ export function createActivator(
         const sshTarget = typeof settings.sshTarget === 'string' ? settings.sshTarget : ''
         const zaiApiKey = typeof settings.zaiApiKey === 'string' ? settings.zaiApiKey : ''
         const displayMode: DisplayMode = settings.displayMode === 'used' ? 'used' : 'remaining'
-        return { pollMinutes, agyPath, sshTarget, zaiApiKey, displayMode }
+        const rawPort = Number(settings.servePort ?? 18421)
+        const servePort = Number.isFinite(rawPort) ? Math.max(0, Math.min(65535, Math.round(rawPort))) : 0
+        return { pollMinutes, agyPath, sshTarget, zaiApiKey, displayMode, servePort }
       } catch {
         return {
           pollMinutes: DEFAULT_POLL_MIN,
           agyPath: '',
           sshTarget: '',
           zaiApiKey: '',
-          displayMode: 'remaining'
+          displayMode: 'remaining',
+          servePort: 0
         }
       }
     }
@@ -369,16 +473,16 @@ export function createActivator(
       if (inFlight) return inFlight
       inFlight = (async () => {
         try {
-          const { agyPath, sshTarget, zaiApiKey, displayMode } = await readConfig()
+          const { agyPath, sshTarget, zaiApiKey, displayMode, servePort } = await readConfig()
           const resolvedZaiKey = resolveZaiApiKey(zaiApiKey)
+          ensureServer(servePort, !sshTarget.trim())
 
           let agyBuckets: UsageBucket[] = []
           let agyError: string | undefined
           let glmBuckets: UsageBucket[] = []
           let glmError: string | undefined
 
-          // When SSH host is configured, first read the host's GUI-generated snapshot
-          // (avoids macOS Keychain lock over headless SSH and includes both AGY & GLM).
+          // When remote host is configured (HTTP URL or SSH), read the host's snapshot first.
           const remoteSnap = sshTarget.trim()
             ? await fetchSnap(sshTarget.trim(), (m) => orca.log(m))
             : null
@@ -387,6 +491,8 @@ export function createActivator(
           if (remoteSnap) {
             agyBuckets = remoteSnap.agy
             glmBuckets = remoteSnap.glm
+          } else if (/^https?:\/\//i.test(sshTarget.trim())) {
+            agyError = `failed to fetch ${sshTarget.trim()}`
           } else {
             const [agyRes, glmRes] = await Promise.allSettled([
               fetchAgy({ agyPath, sshTarget, zaiApiKey: resolvedZaiKey }),
@@ -414,8 +520,9 @@ export function createActivator(
               orca.log(`GLM refresh failed: ${glmError}`)
             }
 
-            // Persist snapshot locally (zero secrets) so remote SSH clients can read it cleanly
+            // Persist snapshot locally (zero secrets) so remote HTTP/SSH clients can read it cleanly
             if (!sshTarget.trim()) {
+              latestSnap = { updatedAt: Date.now(), agy: agyBuckets, glm: glmBuckets }
               writeLocalSnapshot(agyBuckets, glmBuckets)
             }
           }
@@ -499,6 +606,7 @@ export function createActivator(
     return () => {
       disposed = true
       if (timer) clearInterval(timer)
+      stopServer()
       unsubSettings?.dispose?.()
     }
   }
