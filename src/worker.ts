@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   type DisplayMode,
@@ -15,6 +15,66 @@ const AGY_ITEM_ID = 'agy-usage'
 const GLM_ITEM_ID = 'glm-usage'
 const DEFAULT_POLL_MIN = 3
 const CMD_TIMEOUT_MS = 18_000
+const SNAPSHOT_REL_PATH = '.gemini/config/orca-antigravity-usage/latest-usage.json'
+
+interface UsageSnapshot {
+  updatedAt: number
+  agy: UsageBucket[]
+  glm: UsageBucket[]
+}
+
+function localSnapshotPath(): string {
+  return join(homedir(), SNAPSHOT_REL_PATH)
+}
+
+function writeLocalSnapshot(agy: UsageBucket[], glm: UsageBucket[]): void {
+  if (agy.length === 0 && glm.length === 0) return
+  try {
+    const file = localSnapshotPath()
+    mkdirSync(dirname(file), { recursive: true })
+    const snap: UsageSnapshot = { updatedAt: Date.now(), agy, glm }
+    writeFileSync(file, JSON.stringify(snap), 'utf-8')
+  } catch {
+    // non-fatal cache write failure
+  }
+}
+
+function fetchRemoteSnapshot(sshTarget: string): Promise<UsageSnapshot | null> {
+  return new Promise((resolve) => {
+    execFile(
+      'ssh',
+      [
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'ConnectTimeout=6',
+        sshTarget,
+        `cat ~/${SNAPSHOT_REL_PATH}`
+      ],
+      { timeout: CMD_TIMEOUT_MS, maxBuffer: 256 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout.trim()) {
+          resolve(null)
+          return
+        }
+        try {
+          const parsed = JSON.parse(stdout) as Partial<UsageSnapshot>
+          if (Array.isArray(parsed.agy) || Array.isArray(parsed.glm)) {
+            resolve({
+              updatedAt: Number(parsed.updatedAt || Date.now()),
+              agy: Array.isArray(parsed.agy) ? parsed.agy : [],
+              glm: Array.isArray(parsed.glm) ? parsed.glm : []
+            })
+            return
+          }
+        } catch {
+          // ignore malformed snapshot
+        }
+        resolve(null)
+      }
+    )
+  })
+}
 
 const ZAI_ENDPOINTS = [
   'https://api.z.ai/api/monitor/usage/quota/limit',
@@ -29,6 +89,7 @@ export interface FetchConfig {
 
 export type FetchAgyFn = (cfg: FetchConfig) => Promise<string>
 export type FetchGlmFn = (apiKey: string) => Promise<string>
+export type FetchSnapshotFn = (sshTarget: string) => Promise<UsageSnapshot | null>
 
 function resolveLocalAgyBinary(configuredPath: string): string {
   const custom = configuredPath.trim()
@@ -196,7 +257,8 @@ async function defaultFetchGlm(apiKey: string): Promise<string> {
 
 export function createActivator(
   fetchAgy: FetchAgyFn = defaultFetchAgy,
-  fetchGlm: FetchGlmFn = defaultFetchGlm
+  fetchGlm: FetchGlmFn = defaultFetchGlm,
+  fetchSnap: FetchSnapshotFn = fetchRemoteSnapshot
 ) {
   return function activate(orca: OrcaWorkerApi): () => void {
     let timer: ReturnType<typeof setInterval> | null = null
@@ -239,34 +301,50 @@ export function createActivator(
           const { agyPath, sshTarget, zaiApiKey, displayMode } = await readConfig()
           const resolvedZaiKey = resolveZaiApiKey(zaiApiKey)
 
-          const [agyRes, glmRes] = await Promise.allSettled([
-            fetchAgy({ agyPath, sshTarget, zaiApiKey: resolvedZaiKey }),
-            resolvedZaiKey ? fetchGlm(resolvedZaiKey) : Promise.resolve('')
-          ])
-
-          if (disposed) return 'disposed'
-
           let agyBuckets: UsageBucket[] = []
           let agyError: string | undefined
-          if (agyRes.status === 'fulfilled') {
-            agyBuckets = parseUsageOutput(agyRes.value)
-          } else {
-            agyError = agyRes.reason instanceof Error ? agyRes.reason.message : String(agyRes.reason)
-            orca.log(`AGY refresh failed: ${agyError}`)
-          }
-
           let glmBuckets: UsageBucket[] = []
           let glmError: string | undefined
-          if (glmRes.status === 'fulfilled' && glmRes.value) {
-            try {
-              glmBuckets = parseZaiQuotaJson(glmRes.value).buckets
-            } catch (e) {
-              glmError = e instanceof Error ? e.message : String(e)
-              orca.log(`GLM parse failed: ${glmError}`)
+
+          // When SSH host is configured, first read the host's GUI-generated snapshot
+          // (avoids macOS Keychain lock over headless SSH and includes both AGY & GLM).
+          const remoteSnap = sshTarget.trim() ? await fetchSnap(sshTarget.trim()) : null
+          if (disposed) return 'disposed'
+
+          if (remoteSnap) {
+            agyBuckets = remoteSnap.agy
+            glmBuckets = remoteSnap.glm
+          } else {
+            const [agyRes, glmRes] = await Promise.allSettled([
+              fetchAgy({ agyPath, sshTarget, zaiApiKey: resolvedZaiKey }),
+              resolvedZaiKey ? fetchGlm(resolvedZaiKey) : Promise.resolve('')
+            ])
+
+            if (disposed) return 'disposed'
+
+            if (agyRes.status === 'fulfilled') {
+              agyBuckets = parseUsageOutput(agyRes.value)
+            } else {
+              agyError = agyRes.reason instanceof Error ? agyRes.reason.message : String(agyRes.reason)
+              orca.log(`AGY refresh failed: ${agyError}`)
             }
-          } else if (glmRes.status === 'rejected') {
-            glmError = glmRes.reason instanceof Error ? glmRes.reason.message : String(glmRes.reason)
-            orca.log(`GLM refresh failed: ${glmError}`)
+
+            if (glmRes.status === 'fulfilled' && glmRes.value) {
+              try {
+                glmBuckets = parseZaiQuotaJson(glmRes.value).buckets
+              } catch (e) {
+                glmError = e instanceof Error ? e.message : String(e)
+                orca.log(`GLM parse failed: ${glmError}`)
+              }
+            } else if (glmRes.status === 'rejected') {
+              glmError = glmRes.reason instanceof Error ? glmRes.reason.message : String(glmRes.reason)
+              orca.log(`GLM refresh failed: ${glmError}`)
+            }
+
+            // Persist snapshot locally (zero secrets) so remote SSH clients can read it cleanly
+            if (!sshTarget.trim()) {
+              writeLocalSnapshot(agyBuckets, glmBuckets)
+            }
           }
 
           const nowMs = Date.now()
@@ -284,7 +362,7 @@ export function createActivator(
           })
 
           let glmText = ''
-          if (resolvedZaiKey) {
+          if (resolvedZaiKey || glmBuckets.length > 0) {
             const glmFormatted = formatProviderStatusBar('GLM', 'GLM Coding Plan 사용량', glmBuckets, {
               nowMs,
               mode: displayMode,

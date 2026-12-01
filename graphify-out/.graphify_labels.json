@@ -1,6 +1,9 @@
 {
   "0": "usage.ts",
-  "1": "formatStatusBar",
+  "1": "formatProviderStatusBar",
   "2": "formatBucketCompact",
-  "3": "worker.test.ts"
+  "3": "worker.test.ts",
+  "4": "worker.ts",
+  "5": "curlWithBearer",
+  "6": "defaultFetchAgy"
 }

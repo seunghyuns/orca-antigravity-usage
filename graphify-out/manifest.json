@@ -1,22 +1,22 @@
 {
   "orca-plugin.json": {
-    "mtime": 1796092288.8075435,
-    "ast_hash": "973be0ae41fb78715a3aecda71071987",
+    "mtime": 1796093016.756157,
+    "ast_hash": "5e4db248874c11ab63a71db832bc91ea",
     "semantic_hash": ""
   },
   "src/usage.ts": {
-    "mtime": 1796092288.0267324,
-    "ast_hash": "e99886011ab26d515b27ba71acb72cb5",
+    "mtime": 1796093017.521474,
+    "ast_hash": "68c14c086137e63542d3e1e3a5e21f4f",
     "semantic_hash": ""
   },
   "src/worker.test.ts": {
-    "mtime": 1796092290.7924411,
-    "ast_hash": "38560d06b8a6c211aadb965a951b6931",
+    "mtime": 1796093019.918845,
+    "ast_hash": "46514929d7c137a19691116f6de7e27a",
     "semantic_hash": ""
   },
   "src/worker.ts": {
-    "mtime": 1796092039.361732,
-    "ast_hash": "c49465cf80235193a7729cc3d0673177",
+    "mtime": 1796093019.0669687,
+    "ast_hash": "96522fa7318f9fec5fdb5401c99da44d",
     "semantic_hash": ""
   },
   "tsconfig.json": {

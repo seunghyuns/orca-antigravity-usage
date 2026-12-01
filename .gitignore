@@ -1,2 +1,4 @@
-node_modules/
 .orca/
+node_modules/
+graphify-out/
+latest-usage.json

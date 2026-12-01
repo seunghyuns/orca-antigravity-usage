@@ -92,7 +92,8 @@ test('worker updates both agy-usage and glm-usage statusBarItems with zero refus
     async (key) => {
       seenKey = key
       return SAMPLE_GLM
-    }
+    },
+    async () => null
   )
   const worker = await mountWorker(
     {

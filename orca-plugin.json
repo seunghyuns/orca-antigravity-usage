@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "antigravity-usage",
   "name": "Antigravity & GLM Usage",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Displays all Antigravity (Gemini & Claude/GPT) and GLM Coding Plan (Z.ai) quota buckets in Orca's status bar.",
   "engines": {
     "orca": ">=1.4.248"
