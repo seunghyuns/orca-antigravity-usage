@@ -15,7 +15,7 @@ const AGY_ITEM_ID = 'agy-usage'
 const GLM_ITEM_ID = 'glm-usage'
 const DEFAULT_POLL_MIN = 3
 const CMD_TIMEOUT_MS = 18_000
-const SNAPSHOT_REL_PATH = '.gemini/config/orca-antigravity-usage/latest-usage.json'
+const SNAPSHOT_REL_PATH = '.gemini/config/antigravity-usage-latest.json'
 
 interface UsageSnapshot {
   updatedAt: number
@@ -39,21 +39,28 @@ function writeLocalSnapshot(agy: UsageBucket[], glm: UsageBucket[]): void {
   }
 }
 
-function fetchRemoteSnapshot(sshTarget: string): Promise<UsageSnapshot | null> {
+function fetchRemoteSnapshot(
+  sshTarget: string,
+  log?: (msg: string) => void
+): Promise<UsageSnapshot | null> {
   return new Promise((resolve) => {
+    const sshBin = process.platform === 'win32' ? 'ssh.exe' : 'ssh'
     execFile(
-      'ssh',
+      sshBin,
       [
         '-o',
         'BatchMode=yes',
         '-o',
         'ConnectTimeout=6',
+        '-o',
+        'StrictHostKeyChecking=accept-new',
         sshTarget,
         `cat ~/${SNAPSHOT_REL_PATH}`
       ],
       { timeout: CMD_TIMEOUT_MS, maxBuffer: 256 * 1024 },
-      (err, stdout) => {
+      (err, stdout, stderr) => {
         if (err || !stdout.trim()) {
+          log?.(`remote snapshot failed: ${stderr?.trim() || err?.message || 'empty stdout'}`)
           resolve(null)
           return
         }
@@ -67,8 +74,8 @@ function fetchRemoteSnapshot(sshTarget: string): Promise<UsageSnapshot | null> {
             })
             return
           }
-        } catch {
-          // ignore malformed snapshot
+        } catch (e) {
+          log?.(`remote snapshot parse failed: ${e instanceof Error ? e.message : String(e)}`)
         }
         resolve(null)
       }
@@ -89,7 +96,10 @@ export interface FetchConfig {
 
 export type FetchAgyFn = (cfg: FetchConfig) => Promise<string>
 export type FetchGlmFn = (apiKey: string) => Promise<string>
-export type FetchSnapshotFn = (sshTarget: string) => Promise<UsageSnapshot | null>
+export type FetchSnapshotFn = (
+  sshTarget: string,
+  log?: (msg: string) => void
+) => Promise<UsageSnapshot | null>
 
 function resolveLocalAgyBinary(configuredPath: string): string {
   const custom = configuredPath.trim()
@@ -308,7 +318,9 @@ export function createActivator(
 
           // When SSH host is configured, first read the host's GUI-generated snapshot
           // (avoids macOS Keychain lock over headless SSH and includes both AGY & GLM).
-          const remoteSnap = sshTarget.trim() ? await fetchSnap(sshTarget.trim()) : null
+          const remoteSnap = sshTarget.trim()
+            ? await fetchSnap(sshTarget.trim(), (m) => orca.log(m))
+            : null
           if (disposed) return 'disposed'
 
           if (remoteSnap) {
