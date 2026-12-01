@@ -3,6 +3,7 @@ export interface UsageBucket {
   window: string
   remainingPct: number
   resetAtMs: number | null
+  detail?: string
 }
 
 export type DisplayMode = 'remaining' | 'used'
@@ -38,6 +39,72 @@ export function parseUsageOutput(stdout: string): UsageBucket[] {
   return buckets
 }
 
+interface ZaiLimitRow {
+  type?: string
+  unit?: number
+  number?: number
+  usage?: number
+  currentValue?: number
+  remaining?: number
+  percentage?: number
+  nextResetTime?: number
+}
+
+function zaiWindowLabel(row: ZaiLimitRow): string {
+  const unit = Number(row.unit ?? 0)
+  const num = Number(row.number ?? 0)
+  if (unit === 3 && num === 5) return 'Five Hour Limit'
+  if (unit === 3 && num > 0) return `${num}h Limit`
+  if (unit === 6 && num === 1) return 'Weekly Limit'
+  if (unit === 6 && num > 0) return `${num}w Limit`
+  if (unit === 5 && num > 0) return `${num}m Limit`
+  return row.type || 'Limit'
+}
+
+export function parseZaiQuotaJson(jsonText: string): { level: string; buckets: UsageBucket[] } {
+  const parsed = JSON.parse(jsonText) as {
+    code?: number
+    data?: { level?: string; limits?: ZaiLimitRow[] }
+  }
+  const limits = parsed?.data?.limits
+  if (!Array.isArray(limits)) return { level: '', buckets: [] }
+
+  const level = String(parsed.data?.level ?? '').trim()
+  const buckets: UsageBucket[] = []
+
+  for (const row of limits) {
+    if (!row || typeof row !== 'object') continue
+    let remainingPct: number
+    if (typeof row.usage === 'number' && row.usage > 0 && typeof row.remaining === 'number') {
+      remainingPct = Math.max(0, Math.min(100, Math.round((row.remaining / row.usage) * 100)))
+    } else if (typeof row.percentage === 'number') {
+      remainingPct = Math.max(0, Math.min(100, Math.round(100 - row.percentage)))
+    } else {
+      continue
+    }
+
+    const resetAtMs =
+      typeof row.nextResetTime === 'number' && row.nextResetTime > EPOCH_CUTOFF_MS
+        ? row.nextResetTime
+        : null
+
+    const detail =
+      typeof row.remaining === 'number' && typeof row.usage === 'number'
+        ? `${row.remaining.toLocaleString('en-US')} / ${row.usage.toLocaleString('en-US')}`
+        : undefined
+
+    buckets.push({
+      group: level ? `GLM (${level})` : 'GLM Coding Plan',
+      window: zaiWindowLabel(row),
+      remainingPct,
+      resetAtMs,
+      detail
+    })
+  }
+
+  return { level, buckets }
+}
+
 export function formatCountdown(resetAtMs: number | null, nowMs: number): string {
   if (resetAtMs === null) return ''
   const diffSec = Math.floor((resetAtMs - nowMs) / 1000)
@@ -59,7 +126,7 @@ export function formatCountdown(resetAtMs: number | null, nowMs: number): string
 function windowOrder(windowName: string): number {
   const lower = windowName.toLowerCase()
   if (lower.includes('five hour') || lower.includes('5h') || lower.includes('hour')) return 0
-  if (lower.includes('week')) return 1
+  if (lower.includes('week') || /\dw\b/.test(lower)) return 1
   return 2
 }
 
@@ -74,6 +141,7 @@ function shortGroupLabel(group: string): string {
   const lower = group.toLowerCase()
   if (lower.includes('gemini')) return 'G'
   if (lower.includes('claude') || lower.includes('gpt')) return 'C/G'
+  if (lower.includes('glm')) return 'GLM'
   return group.slice(0, 6)
 }
 
@@ -97,16 +165,31 @@ function formatResetClock(resetAtMs: number | null): string {
   return `${mm}/${dd} ${hh}:${mi}`
 }
 
-export function formatStatusBar(
+const MAX_STATUS_TEXT_LEN = 64
+
+function clampStatusText(text: string): string {
+  return text.length <= MAX_STATUS_TEXT_LEN ? text : `${text.slice(0, MAX_STATUS_TEXT_LEN - 1)}…`
+}
+
+export function formatProviderStatusBar(
+  prefix: string,
+  title: string,
   buckets: UsageBucket[],
-  nowMs = Date.now(),
-  mode: DisplayMode = 'remaining'
+  opts: {
+    nowMs?: number
+    mode?: DisplayMode
+    error?: string
+  } = {}
 ): FormattedStatus {
+  const nowMs = opts.nowMs ?? Date.now()
+  const mode = opts.mode ?? 'remaining'
+  const modeLabel = mode === 'used' ? '사용' : '남음'
+
   if (buckets.length === 0) {
     return {
-      text: 'AGY --',
-      tone: 'neutral',
-      tooltip: 'Antigravity 사용량 정보를 파싱하지 못했습니다. 클릭하여 다시 조회하세요.'
+      text: `${prefix} err`,
+      tone: 'warning',
+      tooltip: `${title} 조회 실패${opts.error ? `\n${opts.error}` : ''}\n클릭하여 재시도`
     }
   }
 
@@ -117,21 +200,22 @@ export function formatStatusBar(
     grouped.set(b.group, list)
   }
 
-  const modeLabel = mode === 'used' ? '사용' : '남음'
-  const segments: string[] = []
-  const tooltipLines: string[] = [`Antigravity 전체 사용량 (${modeLabel} 기준)`]
+  const segs: string[] = []
+  const tooltipLines: string[] = [`${title} (${modeLabel} 기준)`]
 
   for (const [group, list] of grouped.entries()) {
     list.sort((a, b) => windowOrder(a.window) - windowOrder(b.window))
     const compactItems = list.map((b) => formatBucketCompact(b, nowMs, mode))
-    segments.push(`${shortGroupLabel(group)} ${compactItems.join(' · ')}`)
+    const gLabel = shortGroupLabel(group)
+    segs.push(gLabel === prefix ? compactItems.join(' · ') : `${gLabel} ${compactItems.join(' · ')}`)
 
     tooltipLines.push(`\n[${group}]`)
     for (const b of list) {
       const cd = formatCountdown(b.resetAtMs, nowMs)
       const resetInfo = b.resetAtMs ? `${cd ? `${cd} 후, ` : ''}${formatResetClock(b.resetAtMs)} 리셋` : '미소진'
+      const creditInfo = b.detail ? ` · 잔여 ${b.detail}` : ''
       tooltipLines.push(
-        `  • ${shortWindowLabel(b.window)}: 남음 ${b.remainingPct}% / 사용 ${100 - b.remainingPct}% (${resetInfo})`
+        `  • ${shortWindowLabel(b.window)}: 남음 ${b.remainingPct}% / 사용 ${100 - b.remainingPct}%${creditInfo} (${resetInfo})`
       )
     }
   }
@@ -146,8 +230,16 @@ export function formatStatusBar(
   tooltipLines.push(`\n갱신: ${hh}:${mi} · 클릭하여 새로고침`)
 
   return {
-    text: `AGY ${modeLabel} ${segments.join(' | ')}`,
+    text: clampStatusText(`${prefix} ${modeLabel} ${segs.join(' | ')}`),
     tone,
     tooltip: tooltipLines.join('\n')
   }
+}
+
+export function formatStatusBar(
+  buckets: UsageBucket[],
+  nowMs = Date.now(),
+  mode: DisplayMode = 'remaining'
+): FormattedStatus {
+  return formatProviderStatusBar('AGY', 'Antigravity 사용량', buckets, { nowMs, mode })
 }

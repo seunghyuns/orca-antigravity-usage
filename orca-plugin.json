@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "antigravity-usage",
-  "name": "Antigravity Usage",
-  "version": "0.2.1",
-  "description": "Displays all Antigravity quota buckets (Gemini 5h/weekly & Claude/GPT 5h/weekly) in Orca's status bar, locally or via SSH.",
+  "name": "Antigravity & GLM Usage",
+  "version": "0.3.0",
+  "description": "Displays all Antigravity (Gemini & Claude/GPT) and GLM Coding Plan (Z.ai) quota buckets in Orca's status bar.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -22,14 +22,22 @@
         "text": "AGY …",
         "icon": "gauge",
         "tone": "neutral",
-        "tooltip": "Antigravity 전체 사용량 불러오는 중… (클릭하여 새로고침)",
+        "tooltip": "Antigravity 사용량 불러오는 중… (클릭하여 새로고침)",
+        "command": "antigravity-usage.refresh"
+      },
+      {
+        "id": "glm-usage",
+        "text": "GLM …",
+        "icon": "zap",
+        "tone": "neutral",
+        "tooltip": "GLM Coding Plan 사용량 불러오는 중… (클릭하여 새로고침)",
         "command": "antigravity-usage.refresh"
       }
     ],
     "commands": [
       {
         "id": "antigravity-usage.refresh",
-        "title": "Refresh Antigravity Usage"
+        "title": "Refresh Antigravity & GLM Usage"
       }
     ],
     "settings": [
@@ -51,7 +59,7 @@
       {
         "key": "pollIntervalMinutes",
         "title": "Refresh interval (minutes)",
-        "description": "How often to poll `agy -p \"/usage\"` in minutes (1-60).",
+        "description": "How often to refresh quotas in minutes (1-60).",
         "type": "integer",
         "default": 3
       },
@@ -64,8 +72,15 @@
       },
       {
         "key": "sshTarget",
-        "title": "SSH host (optional)",
-        "description": "If set (e.g. user@macbook-ip or SSH config alias), polls `agy -p \"/usage\"` on that remote host over SSH.",
+        "title": "SSH host for Antigravity (optional)",
+        "description": "If set (e.g. user@macbook-ip or SSH alias), polls `agy -p \"/usage\"` on that host over SSH.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "zaiApiKey",
+        "title": "GLM / Z.ai Coding Plan API key (optional)",
+        "description": "Leave blank to auto-read `ZAI_API_KEY` env or `~/.local/share/opencode/auth.json` (`zai-coding-plan`).",
         "type": "string",
         "default": ""
       }

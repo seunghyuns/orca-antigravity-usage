@@ -1,20 +1,34 @@
-import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { execFile, spawn } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { type DisplayMode, formatStatusBar, parseUsageOutput } from './usage'
+import {
+  type DisplayMode,
+  formatProviderStatusBar,
+  parseUsageOutput,
+  parseZaiQuotaJson,
+  type UsageBucket
+} from './usage'
 
-const STATUS_ITEM_ID = 'agy-usage'
+const AGY_ITEM_ID = 'agy-usage'
+const GLM_ITEM_ID = 'glm-usage'
 const DEFAULT_POLL_MIN = 3
 const CMD_TIMEOUT_MS = 18_000
+
+const ZAI_ENDPOINTS = [
+  'https://api.z.ai/api/monitor/usage/quota/limit',
+  'https://open.bigmodel.cn/api/monitor/usage/quota/limit'
+]
 
 export interface FetchConfig {
   agyPath: string
   sshTarget: string
+  zaiApiKey: string
 }
 
-export type FetchUsageFn = (cfg: FetchConfig) => Promise<string>
+export type FetchAgyFn = (cfg: FetchConfig) => Promise<string>
+export type FetchGlmFn = (apiKey: string) => Promise<string>
 
 function resolveLocalAgyBinary(configuredPath: string): string {
   const custom = configuredPath.trim()
@@ -38,7 +52,42 @@ function resolveLocalAgyBinary(configuredPath: string): string {
   return 'agy'
 }
 
-function defaultFetchUsage(cfg: FetchConfig): Promise<string> {
+export function resolveZaiApiKey(configuredKey: string): string {
+  const direct = configuredKey.trim()
+  if (direct) return direct
+  const fromEnv = (process.env.ZAI_API_KEY || process.env.GLM_API_KEY || '').trim()
+  if (fromEnv) return fromEnv
+
+  const home = homedir()
+  const authCandidates =
+    process.platform === 'win32'
+      ? [
+          join(home, '.local', 'share', 'opencode', 'auth.json'),
+          join(process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'opencode', 'auth.json')
+        ]
+      : [join(home, '.local', 'share', 'opencode', 'auth.json')]
+
+  for (const file of authCandidates) {
+    try {
+      if (!existsSync(file)) continue
+      const data = JSON.parse(readFileSync(file, 'utf-8')) as Record<string, unknown>
+      for (const k of ['zai-coding-plan', 'zai', 'zhipu', 'glm']) {
+        const entry = data[k]
+        if (typeof entry === 'string' && entry.trim()) return entry.trim()
+        if (entry && typeof entry === 'object') {
+          const rec = entry as Record<string, unknown>
+          const val = rec.key ?? rec.apiKey ?? rec.token
+          if (typeof val === 'string' && val.trim()) return val.trim()
+        }
+      }
+    } catch {
+      // ignore unreadable auth file
+    }
+  }
+  return ''
+}
+
+function defaultFetchAgy(cfg: FetchConfig): Promise<string> {
   const sshTarget = cfg.sshTarget.trim()
   if (sshTarget) {
     const remoteBin = cfg.agyPath.trim() || '~/.local/bin/agy'
@@ -98,7 +147,57 @@ function defaultFetchUsage(cfg: FetchConfig): Promise<string> {
   })
 }
 
-export function createActivator(fetchUsage: FetchUsageFn = defaultFetchUsage) {
+function curlWithBearer(url: string, apiKey: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl'
+    const child = spawn(
+      curlBin,
+      ['-sS', '--max-time', '8', '-H', 'Accept: application/json', '-K', '-', url],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    )
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk)
+    })
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    child.on('error', (err) => reject(err))
+    child.on('close', (code) => {
+      if (code !== 0) {
+        reject(new Error(stderr.trim() || `curl exit ${code}`))
+        return
+      }
+      resolve(stdout)
+    })
+    // Pass Authorization header via stdin so the API key never appears in process args
+    child.stdin.write(`header = "Authorization: Bearer ${apiKey}"\n`)
+    child.stdin.end()
+  })
+}
+
+async function defaultFetchGlm(apiKey: string): Promise<string> {
+  let lastErr: Error | null = null
+  for (const url of ZAI_ENDPOINTS) {
+    try {
+      const body = await curlWithBearer(url, apiKey)
+      const parsed = JSON.parse(body) as { code?: number; data?: { limits?: unknown[] } }
+      if (parsed.code === 200 && Array.isArray(parsed.data?.limits)) {
+        return body
+      }
+      lastErr = new Error(`unexpected response from ${url}`)
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err))
+    }
+  }
+  throw lastErr ?? new Error('GLM quota fetch failed')
+}
+
+export function createActivator(
+  fetchAgy: FetchAgyFn = defaultFetchAgy,
+  fetchGlm: FetchGlmFn = defaultFetchGlm
+) {
   return function activate(orca: OrcaWorkerApi): () => void {
     let timer: ReturnType<typeof setInterval> | null = null
     let inFlight: Promise<string> | null = null
@@ -108,6 +207,7 @@ export function createActivator(fetchUsage: FetchUsageFn = defaultFetchUsage) {
       pollMinutes: number
       agyPath: string
       sshTarget: string
+      zaiApiKey: string
       displayMode: DisplayMode
     }> => {
       try {
@@ -118,10 +218,17 @@ export function createActivator(fetchUsage: FetchUsageFn = defaultFetchUsage) {
           : DEFAULT_POLL_MIN
         const agyPath = typeof settings.agyPath === 'string' ? settings.agyPath : ''
         const sshTarget = typeof settings.sshTarget === 'string' ? settings.sshTarget : ''
+        const zaiApiKey = typeof settings.zaiApiKey === 'string' ? settings.zaiApiKey : ''
         const displayMode: DisplayMode = settings.displayMode === 'used' ? 'used' : 'remaining'
-        return { pollMinutes, agyPath, sshTarget, displayMode }
+        return { pollMinutes, agyPath, sshTarget, zaiApiKey, displayMode }
       } catch {
-        return { pollMinutes: DEFAULT_POLL_MIN, agyPath: '', sshTarget: '', displayMode: 'remaining' }
+        return {
+          pollMinutes: DEFAULT_POLL_MIN,
+          agyPath: '',
+          sshTarget: '',
+          zaiApiKey: '',
+          displayMode: 'remaining'
+        }
       }
     }
 
@@ -129,28 +236,85 @@ export function createActivator(fetchUsage: FetchUsageFn = defaultFetchUsage) {
       if (inFlight) return inFlight
       inFlight = (async () => {
         try {
-          const { agyPath, sshTarget, displayMode } = await readConfig()
-          const stdout = await fetchUsage({ agyPath, sshTarget })
+          const { agyPath, sshTarget, zaiApiKey, displayMode } = await readConfig()
+          const resolvedZaiKey = resolveZaiApiKey(zaiApiKey)
+
+          const [agyRes, glmRes] = await Promise.allSettled([
+            fetchAgy({ agyPath, sshTarget, zaiApiKey: resolvedZaiKey }),
+            resolvedZaiKey ? fetchGlm(resolvedZaiKey) : Promise.resolve('')
+          ])
+
           if (disposed) return 'disposed'
-          const buckets = parseUsageOutput(stdout)
-          const formatted = formatStatusBar(buckets, Date.now(), displayMode)
+
+          let agyBuckets: UsageBucket[] = []
+          let agyError: string | undefined
+          if (agyRes.status === 'fulfilled') {
+            agyBuckets = parseUsageOutput(agyRes.value)
+          } else {
+            agyError = agyRes.reason instanceof Error ? agyRes.reason.message : String(agyRes.reason)
+            orca.log(`AGY refresh failed: ${agyError}`)
+          }
+
+          let glmBuckets: UsageBucket[] = []
+          let glmError: string | undefined
+          if (glmRes.status === 'fulfilled' && glmRes.value) {
+            try {
+              glmBuckets = parseZaiQuotaJson(glmRes.value).buckets
+            } catch (e) {
+              glmError = e instanceof Error ? e.message : String(e)
+              orca.log(`GLM parse failed: ${glmError}`)
+            }
+          } else if (glmRes.status === 'rejected') {
+            glmError = glmRes.reason instanceof Error ? glmRes.reason.message : String(glmRes.reason)
+            orca.log(`GLM refresh failed: ${glmError}`)
+          }
+
+          const nowMs = Date.now()
+          const agyFormatted = formatProviderStatusBar('AGY', 'Antigravity 사용량', agyBuckets, {
+            nowMs,
+            mode: displayMode,
+            error: agyError
+          })
           await orca.host.call('statusBar.update', {
-            id: STATUS_ITEM_ID,
-            text: formatted.text,
-            tone: formatted.tone,
-            tooltip: formatted.tooltip,
+            id: AGY_ITEM_ID,
+            text: agyFormatted.text,
+            tone: agyFormatted.tone,
+            tooltip: agyFormatted.tooltip,
             visible: true
           })
-          return formatted.text
+
+          let glmText = ''
+          if (resolvedZaiKey) {
+            const glmFormatted = formatProviderStatusBar('GLM', 'GLM Coding Plan 사용량', glmBuckets, {
+              nowMs,
+              mode: displayMode,
+              error: glmError
+            })
+            glmText = glmFormatted.text
+            await orca.host.call('statusBar.update', {
+              id: GLM_ITEM_ID,
+              text: glmFormatted.text,
+              tone: glmFormatted.tone,
+              tooltip: glmFormatted.tooltip,
+              visible: true
+            })
+          } else {
+            await orca.host.call('statusBar.update', {
+              id: GLM_ITEM_ID,
+              visible: false
+            })
+          }
+
+          return glmText ? `${agyFormatted.text} || ${glmText}` : agyFormatted.text
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           orca.log(`usage refresh failed: ${msg}`)
           if (!disposed) {
             await orca.host.call('statusBar.update', {
-              id: STATUS_ITEM_ID,
+              id: AGY_ITEM_ID,
               text: 'AGY err',
               tone: 'warning',
-              tooltip: `Antigravity 사용량 조회 실패: ${msg}\n클릭하여 재시도`,
+              tooltip: `사용량 조회 실패: ${msg}\n클릭하여 재시도`,
               visible: true
             })
           }
